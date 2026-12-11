@@ -4,11 +4,15 @@ const console = createSafeLogger('orderController');
 import Order from '../Models/orderModel.js';
 import Notification from '../Models/notificationModel.js';
 import User from '../Models/userModel.js';
-import { sendOrderConfirmationEmail } from '../config/mailer.js';
+import { sendOrderConfirmation } from '../services/orderConfirmation.js';
 import { nextOrderNumber } from '../services/orderNumber.js';
 import { priceOrder, invalid } from '../services/orderPricing.js';
 import Coupon from '../Models/couponModel.js';
 import { isCardPaymentConfigured } from './paymentController.js';
+import { createHash } from 'node:crypto';
+
+const isUnpaidCard = (order) => order.paymentMethod === 'Credit / Debit Card (Stripe)' &&
+    !['Paid', 'Refunded'].includes(order.paymentStatus);
 
 // ── GET /api/orders/my-orders ───────────────────────────────────────
 export const getMyOrders = async (req, res) => {
@@ -21,12 +25,15 @@ export const getMyOrders = async (req, res) => {
             });
         }
 
-        const orders = await Order.find({ user: userId }).sort({ createdAt: -1 });
+        const history = await Order.find({ user: userId }).sort({ createdAt: -1 });
+        const orders = history.filter((order) => !isUnpaidCard(order));
+        const paymentAttempts = history.filter((order) => isUnpaidCard(order) && order.status !== 'Cancelled');
 
         return res.status(200).json({
             success: true,
             count: orders.length,
             orders,
+            paymentAttempts,
         });
     } catch (error) {
         console.error('GetMyOrders error:', error);
@@ -39,6 +46,7 @@ export const createOrder = async (req, res) => {
     let reservedCoupon = null;
     let orderNumber;
     let saved = false;
+    let checkoutOrderId;
     try {
         const userId = req.user?.id;
         if (!userId) {
@@ -58,7 +66,16 @@ export const createOrder = async (req, res) => {
             });
         }
 
-        const { shippingAddress, paymentMethod } = req.body;
+        const { shippingAddress, paymentMethod, checkoutKey } = req.body;
+        if (checkoutKey !== undefined) {
+            if (typeof checkoutKey !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(checkoutKey)) {
+                throw invalid('Invalid checkout key.');
+            }
+            // MongoDB's unique _id also protects concurrent requests on separate instances.
+            checkoutOrderId = createHash('sha256').update(`${userId}:${checkoutKey}`).digest('hex').slice(0, 24);
+            const existing = await Order.findOne({ _id: checkoutOrderId, user: userId });
+            if (existing) return res.json({ success: true, order: existing });
+        }
         const { items, subtotal, discount, couponCode, shippingFee, tax, totalAmount } = await priceOrder(req.body, userId);
         const card = paymentMethod === 'Credit / Debit Card (Stripe)';
         if (!['Cash on Delivery (COD)', 'Credit / Debit Card (Stripe)'].includes(paymentMethod)) throw invalid('Invalid payment method.');
@@ -81,6 +98,7 @@ export const createOrder = async (req, res) => {
         }
 
         const newOrder = await Order.create({
+            ...(checkoutOrderId ? { _id: checkoutOrderId } : {}),
             user: user._id,
             orderNumber,
             items,
@@ -97,45 +115,9 @@ export const createOrder = async (req, res) => {
         });
 
         saved = true;
+        if (card) return res.status(201).json({ success: true, order: newOrder });
 
-        // 1. Dynamic Notification for User
-        try {
-            await Notification.create({
-                user: user._id,
-                category: 'order',
-                title: 'Order Placed! 🛍️',
-                message: `Your order #${orderNumber} (${items.length} items) has been received and is being prepared.`,
-                orderId: orderNumber,
-                read: false,
-            });
-        } catch (notifErr) {
-            console.error('Order notification creation error:', notifErr);
-        }
-
-        // 2. Send Order Confirmation Email to User
-        const recipientEmail = user.email;
-        let confirmationEmailSent = false;
-        if (recipientEmail) {
-            try {
-                await sendOrderConfirmationEmail(recipientEmail, user.name || shippingAddress.fullName, {
-                    orderNumber,
-                    createdAt: newOrder.createdAt,
-                    items,
-                    subtotal: newOrder.subtotal,
-                    shippingFee: newOrder.shippingFee,
-                    discount: newOrder.discount,
-                    tax: newOrder.tax,
-                    totalAmount: newOrder.totalAmount,
-                    shippingAddress,
-                    paymentMethod: newOrder.paymentMethod,
-                    paymentStatus: newOrder.paymentStatus,
-                    status: newOrder.status,
-                });
-                confirmationEmailSent = true;
-            } catch (mailErr) {
-                console.error('Failed to send order confirmation email:', mailErr);
-            }
-        }
+        const confirmationEmailSent = await sendOrderConfirmation(newOrder, user);
 
         return res.status(201).json({
             success: true,
@@ -150,6 +132,10 @@ export const createOrder = async (req, res) => {
             await Coupon.updateOne({ _id: reservedCoupon._id, 'usedBy.orderNumber': orderNumber }, {
                 $inc: { usageCount: -1 }, $pull: { usedBy: { orderNumber } },
             });
+        }
+        if (checkoutOrderId && !saved && (error.code === 11000 || error.status === 400)) {
+            const existing = await Order.findOne({ _id: checkoutOrderId, user: req.user.id });
+            if (existing) return res.json({ success: true, order: existing });
         }
         console.error('CreateOrder error:', error);
         return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'Server error placing order.' });
@@ -179,7 +165,8 @@ export const getOrderById = async (req, res) => {
 // ── GET /api/orders/admin/all  (admin only) ──────────────────────────
 export const getAllOrders = async (req, res) => {
     try {
-        const orders = await Order.find({}).sort({ createdAt: -1 });
+        const history = await Order.find({}).sort({ createdAt: -1 });
+        const orders = history.filter((order) => !isUnpaidCard(order));
         const totalRevenue = orders
             .filter((o) => o.status !== 'Cancelled')
             .reduce((sum, o) => sum + (o.totalAmount || 0), 0);
@@ -216,8 +203,8 @@ export const updateOrderStatus = async (req, res) => {
         if (!canUpdateOrderStatus(order.status, status)) {
             return res.status(400).json({ success: false, message: 'Orders cannot be moved back to an earlier status.' });
         }
-        if (status === 'Delivered' && order.paymentMethod === 'Credit / Debit Card (Stripe)' && order.paymentStatus !== 'Paid') {
-            return res.status(400).json({ success: false, message: 'Confirm card payment before marking this order as delivered.' });
+        if (isUnpaidCard(order)) {
+            return res.status(400).json({ success: false, message: 'Confirm card payment before updating this order.' });
         }
         order.status = status;
         await order.save();

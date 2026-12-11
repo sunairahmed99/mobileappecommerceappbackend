@@ -144,7 +144,7 @@ test('order confirmation emails account owner with full details and reports deli
         assert.equal(delivered.confirmationEmailSent, true);
         assert.equal(emails[0].to, 'customer@example.com');
         assert.match(emails[0].text, /Real product x 2/);
-        assert.match(emails[0].text, /Total: \$115(?:\n|$)/);
+        assert.match(emails[0].text, /Total: PKR 115(?:\n|$)/);
         assert.match(emails[0].text, /Payment status: Pending/);
         assert.match(emails[0].html, /&lt;Customer&gt;/);
         fail = true;
@@ -169,10 +169,52 @@ test('payment verification requires login and filters orders by owner', async ()
     });
 });
 
+test('replaying a card checkout returns the same unpaid order without confirming it', async () => {
+    catalog();
+    const previousKey = process.env.STRIPE_SECRET_KEY;
+    const previousPublishableKey = process.env.STRIPE_PUBLISHABLE_KEY;
+    process.env.STRIPE_SECRET_KEY = 'sk_test_mock';
+    process.env.STRIPE_PUBLISHABLE_KEY = 'pk_test_mock';
+    mock.method(User, 'findById', async () => user);
+    mock.method(OrderReference, 'create', async () => ({}));
+    const notify = mock.method(Notification, 'create', async () => ({}));
+    let saved;
+    const create = mock.method(Order, 'create', async payload => (saved = { ...payload, id: payload._id }));
+    mock.method(Order, 'findOne', async ({ _id, user: owner }) =>
+        saved?._id === _id && saved.user === owner ? saved : null);
+    mock.method(Order, 'find', () => ({ sort: async () => [saved] }));
+    try {
+        await withServer(async base => {
+            const body = JSON.stringify({
+                checkoutKey: 'b9a9f7a3-0291-4b84-a6ed-96ee9e16ca65',
+                items: [{ productId: pid, qty: 1 }],
+                paymentMethod: 'Credit / Debit Card (Stripe)',
+                shippingAddress: { fullName: 'Customer', phone: '123456789', address: 'Street', city: 'City' },
+            });
+            const createOrder = () => fetch(`${base}/api/orders`, { method: 'POST', headers: authHeaders(), body });
+            const first = await createOrder();
+            const retry = await createOrder();
+            assert.equal(first.status, 201);
+            assert.equal(retry.status, 200);
+            assert.equal((await first.json()).order.id, (await retry.json()).order.id);
+            const history = await fetch(`${base}/api/orders/my-orders`, { headers: authHeaders() }).then(r => r.json());
+            assert.equal(history.orders.length, 0);
+            assert.equal(history.paymentAttempts[0].id, saved.id);
+        });
+        assert.equal(create.mock.callCount(), 1);
+        assert.equal(notify.mock.callCount(), 0);
+    } finally {
+        if (previousKey === undefined) delete process.env.STRIPE_SECRET_KEY;
+        else process.env.STRIPE_SECRET_KEY = previousKey;
+        if (previousPublishableKey === undefined) delete process.env.STRIPE_PUBLISHABLE_KEY;
+        else process.env.STRIPE_PUBLISHABLE_KEY = previousPublishableKey;
+    }
+});
+
 test('payment confirmation checks session, owner, currency, amount and paid status', async () => {
     const order = { _id: pid, user: uid, totalAmount: 50, status: 'Processing', stripeCheckoutSessionId: 'cs_expected' };
     mock.method(Order, 'findById', () => ({ select: async () => order }));
-    const update = mock.method(Order, 'updateOne', async () => ({}));
+    const update = mock.method(Order, 'updateOne', async () => ({ matchedCount: 1 }));
     const session = { id: 'cs_expected', metadata: { orderId: pid, userId: uid }, currency: process.env.STRIPE_CURRENCY || 'usd', amount_total: 5000, payment_status: 'paid', payment_intent: 'pi_real' };
     for (const patch of [{ id: 'other' }, { metadata: { orderId: pid, userId: other } }, { currency: 'eur' }, { amount_total: 1 }, { payment_status: 'unpaid' }]) {
         assert.equal(await confirmSession({ ...session, ...patch }), false);

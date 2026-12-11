@@ -172,16 +172,17 @@ export const sendWelcomeEmail = async (toEmail, userName) => {
 
 // ── Send Order Confirmation Email with Details ──
 export const sendOrderConfirmationEmail = async (toEmail, userName, order) => {
+    const money = (amount) => `PKR ${Number(amount || 0).toLocaleString('en-PK', { maximumFractionDigits: 0 })}`;
     const transporter = createTransporter();
     const text = [
         `Hello ${userName},`,
         `Your order ${order.orderNumber} has been received.`,
-        ...order.items.map(item => `${item.name}${item.size ? ` / ${item.size}` : ''}${item.color ? ` / ${item.color}` : ''} x ${item.qty}: $${Number(item.price * item.qty).toFixed(0)}`),
-        `Subtotal: $${Number(order.subtotal || 0).toFixed(0)}`,
-        `Discount: $${Number(order.discount || 0).toFixed(0)}`,
-        `Shipping: $${Number(order.shippingFee || 0).toFixed(0)}`,
-        `Tax: $${Number(order.tax || 0).toFixed(0)}`,
-        `Total: $${Number(order.totalAmount || 0).toFixed(0)}`,
+        ...order.items.map(item => `${item.name}${item.size ? ` / ${item.size}` : ''}${item.color ? ` / ${item.color}` : ''} x ${item.qty}: ${money(item.price * item.qty)}`),
+        `Subtotal: ${money(order.subtotal || 0)}`,
+        `Discount: ${money(order.discount || 0)}`,
+        `Shipping: ${money(order.shippingFee || 0)}`,
+        `Tax: ${money(order.tax || 0)}`,
+        `Total: ${money(order.totalAmount || 0)}`,
         `Delivery: ${order.shippingAddress.fullName}, ${order.shippingAddress.address}, ${order.shippingAddress.city}`,
         `Phone: ${order.shippingAddress.phone}`,
         `Payment method: ${order.paymentMethod}`,
@@ -210,7 +211,7 @@ export const sendOrderConfirmationEmail = async (toEmail, userName, order) => {
                 ${item.qty}
             </td>
             <td style="padding: 12px 8px; text-align: right; color: #1e293b; font-weight: 600; font-size: 14px; vertical-align: middle;">
-                $${Number(item.price * item.qty).toFixed(0)}
+                ${money(item.price * item.qty)}
             </td>
         </tr>
     `).join('');
@@ -278,27 +279,27 @@ export const sendOrderConfirmationEmail = async (toEmail, userName, order) => {
                             <table style="width: 100%; font-size: 14px; color: #475569;">
                                 <tr>
                                     <td style="padding: 4px 0;">Subtotal</td>
-                                    <td style="padding: 4px 0; text-align: right;">$${Number(order.subtotal || 0).toFixed(0)}</td>
+                                    <td style="padding: 4px 0; text-align: right;">${money(order.subtotal || 0)}</td>
                                 </tr>
                                 <tr>
                                     <td style="padding: 4px 0;">Shipping Fee</td>
-                                    <td style="padding: 4px 0; text-align: right;">${Number(order.shippingFee || 0) === 0 ? '<strong style="color: #16a34a;">FREE</strong>' : `$${Number(order.shippingFee).toFixed(0)}`}</td>
+                                    <td style="padding: 4px 0; text-align: right;">${Number(order.shippingFee || 0) === 0 ? '<strong style="color: #16a34a;">FREE</strong>' : `${money(order.shippingFee)}`}</td>
                                 </tr>
                                 ${order.discount ? `
                                 <tr>
                                     <td style="padding: 4px 0; color: #16a34a;">Discount</td>
-                                    <td style="padding: 4px 0; text-align: right; color: #16a34a;">-$${Number(order.discount).toFixed(0)}</td>
+                                    <td style="padding: 4px 0; text-align: right; color: #16a34a;">-${money(order.discount)}</td>
                                 </tr>` : ''}
                                 <tr>
                                     <td style="padding: 4px 0;">Tax</td>
-                                    <td style="padding: 4px 0; text-align: right;">$${Number(order.tax || 0).toFixed(0)}</td>
+                                    <td style="padding: 4px 0; text-align: right;">${money(order.tax || 0)}</td>
                                 </tr>
                                 <tr>
                                     <td colspan="2" style="border-top: 2px dashed #cbd5e1; padding-top: 10px; font-size: 18px; font-weight: 800; color: #0f172a;">
                                         <table style="width: 100%;">
                                             <tr>
                                                 <td style="font-size: 17px; font-weight: 800; color: #0f172a;">Total Amount</td>
-                                                <td style="text-align: right; font-size: 18px; font-weight: 800; color: #2563eb;">$${Number(order.totalAmount || 0).toFixed(0)}</td>
+                                                <td style="text-align: right; font-size: 18px; font-weight: 800; color: #2563eb;">${money(order.totalAmount || 0)}</td>
                                             </tr>
                                         </table>
                                     </td>

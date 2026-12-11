@@ -1,6 +1,7 @@
 import Stripe from 'stripe';
 import Order from '../Models/orderModel.js';
 import { invalid } from '../services/orderPricing.js';
+import { sendPaidOrderConfirmation } from '../services/orderConfirmation.js';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 dotenv.config({ quiet: true });
@@ -70,7 +71,7 @@ async function startPayment(req, res, supportsSheet) {
     try {
         const api = client();
         const order = await ownedOrder(req);
-        if (order.paymentStatus === 'Paid') throw invalid('This order has already been paid.');
+        if (order.paymentStatus === 'Paid') return res.json({ success: true, status: 'Paid' });
         if (order.paymentStatus !== 'Pending') throw invalid('This order is no longer payable.', 409);
         if (order.totalAmount <= 0) throw invalid('Card payment requires a positive total.');
         const canUseSheet = supportsSheet && isPaymentSheetConfigured();
@@ -84,8 +85,7 @@ async function startPayment(req, res, supportsSheet) {
             const existing = await api.checkout.sessions.retrieve(order.stripeCheckoutSessionId);
             if (existing.status === 'open') return res.json({ success: true, url: existing.url });
             if (existing.status === 'complete') {
-                await confirmSession(existing);
-                throw invalid('Checkout is complete. Refresh payment status.');
+                return res.json({ success: true, status: await confirmSession(existing) ? 'Paid' : 'Processing' });
             }
         }
         const returnBase = process.env.PAYMENT_RETURN_URL;
@@ -108,24 +108,28 @@ async function startPayment(req, res, supportsSheet) {
 }
 
 async function sendPaymentSheet(api, order, userId, res) {
-    const intent = order.stripePaymentIntentId
+    const previous = order.stripePaymentIntentId
         ? await api.paymentIntents.retrieve(order.stripePaymentIntentId)
+        : null;
+    // A canceled intent is terminal. All retries replacing it use the same key.
+    const intent = previous && previous.status !== 'canceled'
+        ? previous
         : await api.paymentIntents.create({
             amount: Math.round(order.totalAmount * 100), currency: currency(),
             payment_method_types: ['card'],
             metadata: { orderId: String(order._id), userId: String(userId) },
-        }, { idempotencyKey: `payment-sheet:${order._id}` });
+        }, { idempotencyKey: `payment-sheet:${order._id}${previous ? `:${previous.id}` : ''}` });
     const saved = await Order.updateOne({
         _id: order._id, stripePaymentFlow: 'sheet', status: { $ne: 'Cancelled' }, paymentStatus: 'Pending',
-        stripePaymentIntentId: { $in: [null, intent.id] },
+        stripePaymentIntentId: { $in: [previous?.id ?? null, intent.id] },
     }, { $set: { stripePaymentIntentId: intent.id } });
     if (!saved.matchedCount) throw invalid('This order is no longer payable.', 409);
     if (intent.status === 'succeeded') {
         const paid = await confirmIntent(intent);
-        return res.json({ success: true, status: paid ? 'Paid' : 'Pending' });
+        return res.json({ success: true, status: paid ? 'Paid' : 'Processing' });
     }
-    if (intent.status === 'processing') return res.json({ success: true, status: 'Pending' });
-    if (intent.status === 'canceled') throw invalid('This payment was canceled.', 409);
+    if (intent.status === 'processing' || intent.status === 'requires_capture') return res.json({ success: true, status: 'Processing' });
+    if (intent.status === 'canceled') return res.json({ success: true, status: 'Cancelled' });
     res.set('Cache-Control', 'no-store');
     return res.json({
         success: true, paymentIntentClientSecret: intent.client_secret,
@@ -142,11 +146,12 @@ async function confirmIntent(intent) {
     });
     if (!order || intent.amount_received !== Math.round(order.totalAmount * 100)) return false;
     if (order.paymentStatus === 'Paid') return true;
-    const result = await Order.updateOne({
+    const filter = {
         _id: order._id, stripePaymentIntentId: intent.id, status: { $ne: 'Cancelled' },
-        paymentStatus: { $in: ['Pending', 'Paid'] },
-    }, { $set: { paymentStatus: 'Paid' } });
-    return Boolean(result.matchedCount);
+    };
+    const result = await Order.updateOne({ ...filter, paymentStatus: 'Pending' }, { $set: { paymentStatus: 'Paid' } });
+    if (result.modifiedCount) await sendPaidOrderConfirmation(order);
+    return Boolean(result.matchedCount || await Order.exists({ ...filter, paymentStatus: 'Paid' }));
 }
 
 export async function confirmSession(session) {
@@ -154,23 +159,34 @@ export async function confirmSession(session) {
     if (!order || order.status === 'Cancelled' || order.stripeCheckoutSessionId !== session.id ||
         String(order.user) !== session.metadata?.userId || session.currency !== currency() ||
         session.amount_total !== Math.round(order.totalAmount * 100) || session.payment_status !== 'paid') return false;
-    await Order.updateOne({ _id: order._id, paymentStatus: 'Pending', status: { $ne: 'Cancelled' } }, {
+    if (order.paymentStatus === 'Paid') return true;
+    const filter = {
+        _id: order._id, stripeCheckoutSessionId: session.id,
+        status: { $ne: 'Cancelled' },
+    };
+    const result = await Order.updateOne({ ...filter, paymentStatus: 'Pending' }, {
         $set: { paymentStatus: 'Paid', stripePaymentIntentId: session.payment_intent },
     });
-    return true;
+    if (result.modifiedCount) await sendPaidOrderConfirmation(order);
+    return Boolean(result.matchedCount || await Order.exists({ ...filter, paymentStatus: 'Paid' }));
 }
 
 export const verifyPayment = async (req, res) => {
     try {
         const order = await ownedOrder(req);
-        if (order.stripeCheckoutSessionId && order.paymentStatus !== 'Paid') {
+        let status = order.paymentStatus;
+        if (order.stripeCheckoutSessionId && status === 'Pending') {
             const session = await client().checkout.sessions.retrieve(order.stripeCheckoutSessionId);
-            if (await confirmSession(session)) order.paymentStatus = 'Paid';
-        } else if (order.stripePaymentFlow === 'sheet' && order.stripePaymentIntentId && order.paymentStatus !== 'Paid') {
+            if (await confirmSession(session)) status = order.paymentStatus = 'Paid';
+            else if (session.status === 'complete') status = 'Processing';
+        } else if (order.stripePaymentFlow === 'sheet' && order.stripePaymentIntentId && status === 'Pending') {
             const intent = await client().paymentIntents.retrieve(order.stripePaymentIntentId);
-            if (await confirmIntent(intent)) order.paymentStatus = 'Paid';
+            if (await confirmIntent(intent)) status = order.paymentStatus = 'Paid';
+            else if (['processing', 'requires_capture', 'succeeded'].includes(intent.status)) status = 'Processing';
+            else if (intent.status === 'canceled') status = 'Cancelled';
+            else if (intent.status === 'requires_payment_method' && intent.last_payment_error) status = 'RetryRequired';
         }
-        return res.json({ success: true, status: order.paymentStatus, order });
+        return res.json({ success: true, status, order });
     } catch (error) { return handleError(res, error, 'verify'); }
 };
 
