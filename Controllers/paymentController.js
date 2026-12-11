@@ -14,12 +14,26 @@ export const isCardPaymentConfigured = () => isCardCheckoutConfigured() || isPay
 let stripe;
 const client = () => {
     if (!isStripeLiveOrTestConfigured()) throw invalid('Card payments are currently unavailable.', 503);
-    return stripe ||= new Stripe(process.env.STRIPE_SECRET_KEY);
+    // Keep the card-only request compatible with the API version used in config/stripe.js.
+    return stripe ||= new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: '2024-06-20' });
 };
 const currency = () => (process.env.STRIPE_CURRENCY || 'usd').toLowerCase();
-const handleError = (res, error) => res.status(error.status || 500).json({
-    success: false, message: error.status ? error.message : 'Unable to process payment. Please try again.',
-});
+const handleError = (res, error, operation) => {
+    const status = error.status || 500;
+    if (status >= 500) {
+        // Stripe error messages and raw payloads can contain credentials or payment data.
+        console.error('Payment request failed', {
+            operation,
+            type: error.type || error.name,
+            code: error.code,
+            providerStatus: error.statusCode,
+            providerRequestId: error.requestId,
+        });
+    }
+    return res.status(status).json({
+        success: false, message: status < 500 ? error.message : 'Unable to process payment. Please try again.',
+    });
+};
 
 export const getPaymentConfig = (_req, res) => res.json({
     success: true, isConfigured: isCardCheckoutConfigured(), paymentSheetConfigured: isPaymentSheetConfigured(), currency: currency(),
@@ -90,7 +104,7 @@ async function startPayment(req, res, supportsSheet) {
         order.stripeCheckoutSessionId = session.id;
         await order.save();
         return res.json({ success: true, url: session.url });
-    } catch (error) { return handleError(res, error); }
+    } catch (error) { return handleError(res, error, supportsSheet ? 'payment-sheet' : 'checkout-session'); }
 }
 
 async function sendPaymentSheet(api, order, userId, res) {
@@ -157,7 +171,7 @@ export const verifyPayment = async (req, res) => {
             if (await confirmIntent(intent)) order.paymentStatus = 'Paid';
         }
         return res.json({ success: true, status: order.paymentStatus, order });
-    } catch (error) { return handleError(res, error); }
+    } catch (error) { return handleError(res, error, 'verify'); }
 };
 
 export const stripeWebhook = async (req, res) => {
