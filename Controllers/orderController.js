@@ -2,9 +2,8 @@ import { ORDER_STATUSES, canUpdateOrderStatus } from '../services/orderStatus.js
 import { createSafeLogger } from '../services/safeLogger.js';
 const console = createSafeLogger('orderController');
 import Order from '../Models/orderModel.js';
-import Notification from '../Models/notificationModel.js';
 import User from '../Models/userModel.js';
-import { sendOrderConfirmation } from '../services/orderConfirmation.js';
+import { notifyCustomerAboutOrder, sendOrderConfirmation } from '../services/orderConfirmation.js';
 import { nextOrderNumber } from '../services/orderNumber.js';
 import { priceOrder, invalid } from '../services/orderPricing.js';
 import Coupon from '../Models/couponModel.js';
@@ -206,27 +205,26 @@ export const updateOrderStatus = async (req, res) => {
         if (isUnpaidCard(order)) {
             return res.status(400).json({ success: false, message: 'Confirm card payment before updating this order.' });
         }
-        order.status = status;
-        await order.save();
-
-        // Create a notification for the user if there is one
-        if (order.user) {
-            try {
-                await Notification.create({
-                    user: order.user,
-                    category: 'order',
-                    title: `Order ${status} 📦`,
-                    message: `Your order #${order.orderNumber} status has been updated to "${status}".`,
-                    orderId: order.orderNumber,
-                    read: false,
-                });
-            } catch {}
+        let updatedOrder = order;
+        if (order.status !== status) {
+            updatedOrder = await Order.findOneAndUpdate(
+                { _id: order._id, status: order.status },
+                { $set: { status } },
+                { new: true, runValidators: true },
+            );
+            if (!updatedOrder) {
+                return res.status(409).json({ success: false, message: 'Order status changed. Refresh and try again.' });
+            }
+            await notifyCustomerAboutOrder(
+                updatedOrder, undefined, `Order ${status}`,
+                `Your order #${updatedOrder.orderNumber} status has been updated to "${status}".`,
+            );
         }
 
         return res.status(200).json({
             success: true,
             message: `Order status updated to "${status}".`,
-            order,
+            order: updatedOrder,
         });
     } catch (error) {
         console.error('UpdateOrderStatus error:', error);
