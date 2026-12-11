@@ -5,45 +5,43 @@ import User from '../Models/userModel.js';
 import Order from '../Models/orderModel.js';
 
 // ── EXPO / FIREBASE PUSH SENDER HELPER ─────────────────────────────
+const isExpoPushToken = (token) => typeof token === 'string' && /^Expo(nent)?PushToken\[[A-Za-z0-9_-]+\]$/.test(token);
+
 export const sendPushNotification = async (pushTokens, title, body, data = {}) => {
-    try {
-        const tokens = Array.isArray(pushTokens) ? pushTokens : [pushTokens];
-        const validTokens = tokens.filter(
-            (t) => typeof t === 'string' && /^Expo(nent)?PushToken\[[A-Za-z0-9_-]+\]$/.test(t)
-        );
-
-        if (validTokens.length === 0) {
-            console.log('No valid push tokens provided.');
-            return null;
+    const tokens = [...new Set(pushTokens)].filter(isExpoPushToken);
+    const summary = { attempted: tokens.length, accepted: 0, failed: 0, credentialError: false };
+    for (let offset = 0; offset < tokens.length; offset += 100) {
+        const batch = tokens.slice(offset, offset + 100);
+        try {
+            const response = await fetch('https://exp.host/--/api/v2/push/send', {
+                method: 'POST',
+                headers: {
+                    Accept: 'application/json',
+                    'Content-Type': 'application/json',
+                    ...(process.env.EXPO_PUSH_ACCESS_TOKEN ? { Authorization: `Bearer ${process.env.EXPO_PUSH_ACCESS_TOKEN}` } : {}),
+                },
+                body: JSON.stringify(batch.map(to => ({
+                    to, sound: 'default', title, body, data, priority: 'high', channelId: 'default',
+                }))),
+                signal: AbortSignal.timeout(8000),
+            });
+            const result = await response.json();
+            const tickets = response.ok && Array.isArray(result.data) ? result.data : [];
+            summary.accepted += tickets.filter(ticket => ticket?.status === 'ok').length;
+            summary.credentialError ||= [...tickets, ...(Array.isArray(result.errors) ? result.errors : [])]
+                .some(ticket => ['InvalidCredentials', 'UNAUTHORIZED'].includes(ticket?.details?.error || ticket?.code));
+        } catch (error) {
+            console.error('Push request failed:', error);
         }
-
-        const messages = validTokens.map((token) => ({
-            to: token,
-            sound: 'default',
-            title,
-            body,
-            data,
-            priority: 'high',
-            channelId: 'default',
-        }));
-
-        const response = await fetch('https://exp.host/--/api/v2/push/send', {
-            method: 'POST',
-            headers: {
-                Accept: 'application/json',
-                'Accept-encoding': 'gzip, deflate',
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(messages),
-        });
-
-        const result = await response.json();
-        console.log('Push notification response:', result);
-        return result;
-    } catch (error) {
-        console.error('sendPushNotification error:', error);
-        return null;
     }
+    summary.failed = summary.attempted - summary.accepted;
+    return summary;
+};
+
+const pushSummary = ({ attempted, accepted, failed, credentialError }) => {
+    if (!attempted) return 'No devices registered for push.';
+    if (credentialError) return `Expo accepted ${accepted} push request(s); ${failed} failed. Check Expo push credentials.`;
+    return `Expo accepted ${accepted} of ${attempted} push request(s).`;
 };
 
 // ── POST /api/notifications/push-token ──────────────────────────────
@@ -56,7 +54,7 @@ export const savePushToken = async (req, res) => {
             return res.status(401).json({ success: false, message: 'Authentication required.' });
         }
 
-        if (typeof pushToken !== 'string' || !/^Expo(nent)?PushToken\[[A-Za-z0-9_-]+\]$/.test(pushToken)) {
+        if (!isExpoPushToken(pushToken)) {
             return res.status(400).json({ success: false, message: 'Push token is required.' });
         }
 
@@ -114,7 +112,7 @@ export const sendPushToUser = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: `Push notification delivered to ${targetTokens.length} device(s).`,
+            message: pushSummary(result),
             result,
         });
     } catch (error) {
@@ -318,13 +316,10 @@ export const sendDealNotification = async (req, res) => {
         const pushTokens = targetUsers.map((u) => u.pushToken).filter(Boolean);
 
         // 2. Send Expo push notifications to devices
-        let pushResult = null;
-        if (pushTokens.length > 0) {
-            pushResult = await sendPushNotification(pushTokens, title.trim(), message.trim(), {
-                type: dealType || 'deal',
-                url: '/shop',
-            });
-        }
+        const pushResult = await sendPushNotification(pushTokens, title.trim(), message.trim(), {
+            type: dealType || 'deal',
+            screen: '/shop',
+        });
 
         // 3. Create In-App notifications in Database
         if (audienceType === 'all') {
@@ -353,9 +348,9 @@ export const sendDealNotification = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: `Deal notification delivered! (${targetUsers.length} customer(s) targeted, ${pushTokens.length} push notification(s) sent).`,
+            message: `Alert saved. ${pushSummary(pushResult)}`,
             recipientsCount: targetUsers.length,
-            pushDeliveredCount: pushTokens.length,
+            pushDeliveredCount: pushResult.accepted,
             pushResult,
         });
     } catch (error) {
@@ -410,14 +405,11 @@ export const sendCouponCampaign = async (req, res) => {
 
         // 1. Send Push notification to devices with push tokens
         const pushTokens = targetUsers.map((u) => u.pushToken).filter(Boolean);
-        let pushResult = null;
-        if (pushTokens.length > 0) {
-            pushResult = await sendPushNotification(pushTokens, customTitle, customMessage, {
-                type: 'coupon',
-                couponCode: formattedCode,
-                url: '/cart',
-            });
-        }
+        const pushResult = await sendPushNotification(pushTokens, customTitle, customMessage, {
+            type: 'coupon',
+            couponCode: formattedCode,
+            screen: '/cart',
+        });
 
         // 2. Create in-app notifications with couponCode so it pops up in their Profile alerts
         if (audienceType === 'all') {
@@ -450,9 +442,9 @@ export const sendCouponCampaign = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: `Coupon "${formattedCode}" sent successfully! (${targetUsers.length} customer(s) received in Profile Alerts & ${pushTokens.length} push notification(s) dispatched).`,
+            message: `Coupon "${formattedCode}" saved in Profile Alerts. ${pushSummary(pushResult)}`,
             recipientsCount: targetUsers.length,
-            pushDeliveredCount: pushTokens.length,
+            pushDeliveredCount: pushResult.accepted,
             pushResult,
         });
     } catch (error) {

@@ -17,6 +17,7 @@ import DeliverySettings from '../Models/deliverySettingsModel.js';
 import { generateToken, authenticateToken } from '../config/jwt.js';
 import { priceOrder } from '../services/orderPricing.js';
 import { confirmSession } from '../Controllers/paymentController.js';
+import { sendPushNotification } from '../Controllers/notificationController.js';
 import { sanitizeInputs, rateLimit } from '../middleware/security.js';
 import { initSocket } from '../socket.js';
 
@@ -36,6 +37,23 @@ async function withServer(fn, sockets = false) {
     finally { if (io) io.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 }
 const authHeaders = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${generateToken(uid, 'admin')}` });
+
+test('push reporting distinguishes accepted tickets from missing FCM credentials', async () => {
+    const request = mock.method(globalThis, 'fetch', async () => ({
+        ok: true,
+        json: async () => ({ data: [
+            { status: 'ok', id: 'ticket' },
+            { status: 'error', details: { error: 'InvalidCredentials' } },
+        ] }),
+    }));
+    const first = 'ExpoPushToken[device-one]';
+    const second = 'ExpoPushToken[device-two]';
+    const result = await sendPushNotification([first, second, first, 'invalid'], 'Announcement', 'Hello');
+    assert.deepEqual(result, { attempted: 2, accepted: 1, failed: 1, credentialError: true });
+    const messages = JSON.parse(request.mock.calls[0].arguments[1].body);
+    assert.equal(messages.length, 2);
+    assert.equal(messages[0].channelId, 'default');
+});
 function catalog() {
     mock.method(StoreSettings, 'findOne', async () => null);
     mock.method(DeliverySettings, 'findOne', async () => ({ isActive: true, deliveryCharge: 10, freeDeliveryThreshold: 1000 }));
